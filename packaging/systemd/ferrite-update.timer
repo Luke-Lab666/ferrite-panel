@@ -1,0 +1,10 @@
+[Unit]
+Description=Ferrite 每日更新窗口（默认关闭）
+
+[Timer]
+OnCalendar=*-*-* 04:10:00
+RandomizedDelaySec=20min
+Persistent=false
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 190 98" preserveAspectRatio="none" aria-hidden="true">
+<rect width="190" height="98" fill="#171b21"/>
+<path d="M0 0H190V13H18V98H0Z" fill="#252b32"/>
+<rect x="5" y="4" width="7" height="5" rx="1" fill="#fa6b2e"/>
+<rect x="16" y="5" width="22" height="3" rx="1.5" fill="#9ba9bb"/>
+<circle cx="181" cy="6.5" r="3.5" fill="#434b57"/>
+  <rect x="6" y="20" width="6" height="6" rx="1.5" fill="#fa6b2e"/>
+<rect x="6" y="32" width="6" height="6" rx="1.5" fill="#434b57"/>
+<rect x="6" y="44" width="6" height="6" rx="1.5" fill="#434b57"/>
+<rect x="6" y="56" width="6" height="6" rx="1.5" fill="#434b57"/>
+  <rect x="25" y="19" width="28" height="4" rx="2" fill="#9ba9bb"/>
+<rect x="25" y="28" width="48" height="41" rx="4" fill="#252b32"/>
+<rect x="78" y="28" width="106" height="41" rx="4" fill="#252b32"/>
+<rect x="25" y="74" width="48" height="25" rx="4" fill="#252b32"/>
+<rect x="78" y="74" width="106" height="25" rx="4" fill="#252b32"/>
+  <rect x="30" y="33" width="13" height="2.6" rx="1" fill="#9ba9bb"/>
+<rect x="84" y="33" width="23" height="2.6" rx="1" fill="#9ba9bb"/>
+<rect x="84" y="39" width="14" height="4" rx="1" fill="#679dff"/>
+<rect x="104" y="39" width="14" height="4" rx="1" fill="#19b497"/>
+  <path d="M34 44l7-4h23l-7 4v7H34Z" fill="#434b57"/>
+<path d="M57 44l7-4v7l-7 4z" fill="#9ba9bb"/>
+  <path d="M34 57H63M34 62H63M31 80h34M31 87h34M31 94h34M85 80h86M85 87h86M85 94h86" stroke="#434b57" stroke-width="2.5" stroke-linecap="round"/>
+  <path d="M84 57l10-6 7 3 9-7 7 3 5-6 7 10 8 2 9-5 6 2 8-6 6 2 12-6v20H84Z" fill="#304773"/>
+<path d="M84 57l10-6 7 3 9-7 7 3 5-6 7 10 8 2 9-5 6 2 8-6 6 2 12-6" stroke="#679dff" stroke-width="1.4" fill="none"/>
+  <path d="M84 59l11-2 18 2 9-3 8 4 22-3 12 2 14-4" stroke="#22b89b" stroke-width="1.1" fill="none"/>
+</svg>

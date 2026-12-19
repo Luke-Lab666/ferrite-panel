@@ -1,0 +1,19 @@
+[workspace]
+resolver = "3"
+members = ["crates/panel", "crates/agent", "crates/core", "crates/proto"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license-file = "LICENSE"
+publish = false
+
+# 使用通用 x86_64 目标编译，禁止 -march=native
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+# 开发构建里让密码哈希相关依赖保持优化，否则 Argon2 在 debug 下会慢到影响登录和测试
+[profile.dev.package.argon2]
+opt-level = 3

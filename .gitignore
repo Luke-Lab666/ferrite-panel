@@ -1,0 +1,52 @@
+# Rust
+/target
+
+# 前端
+web/node_modules/
+web/dist/
+
+# 本地数据库、密钥、环境变量（绝不提交）
+*.db
+*.db-journal
+*.sqlite
+*.pem
+*.key
+.env
+.env.*
+
+# 系统与编辑器
+.DS_Store
+.idea/
+.vscode/
+
+# 本地运行数据（数据库等）
+/data/
+
+# Claude Code 本地配置
+.claude/
+/dist
+# 迁移扫描报告（含内网地址，只留在本机）
+/migrate/
+ferrite-migrate-*.txt
+
+# 本地交接、现场资料和设备专用运维任务
+/.ferrite-local/
+/docs/HANDOFF.md
+/docs/upgrade-bark.md
+/docs/local/
+/scripts/debian-router/
+/scripts/migrate-scan*.sh
+/scripts/vm-lab/cutover-lab.py
+/scripts/cutover/profile-debian-router.json
+*.private.*
+*.env.local
+*.db-wal
+*.db-shm
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.p12
+*.pfx
+*.bundle
+*.log
+**/__pycache__/

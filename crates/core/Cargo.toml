@@ -1,0 +1,25 @@
+[package]
+name = "ferrite-core"
+description = "Ferrite 公共业务逻辑（配置模型、渲染等，后续阶段逐步填充）"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[dependencies]
+aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "alloc", "zeroize"] }
+cbc = { version = "0.2.1", features = ["alloc", "zeroize"] }
+ecb = { version = "0.2.1", features = ["alloc", "zeroize"] }
+getrandom = "0.4.4"
+zeroize = "1"
+base64 = "0.23.1"
+ferrite-proto = { version = "0.1.0", path = "../proto" }
+hmac = "0.13.0"
+ipnet = "2.12.3"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha1 = "0.11.0"
+sha2 = "0.11.3"
+similar = "3.3.0"
+toml = "1.2.3"
+url = "2.5.9"

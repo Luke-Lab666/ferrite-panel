@@ -1,0 +1,95 @@
+{
+  "comment": "隔离实验使用的示例。必须根据独立环境逐项修改。不要直接应用到实际网络。",
+  "panel": "http://127.0.0.1:8080",
+  "username": "admin",
+  "stop_units": [
+    "example-ddns.timer",
+    "example-ipv6.service",
+    "example-ppp.service",
+    "dnsmasq.service"
+  ],
+  "disable_units": [
+    "networking.service"
+  ],
+  "mask_units": [
+    "nftables.service"
+  ],
+  "ifdown": [
+    "wan0"
+  ],
+  "move_files": [
+    "/etc/network/interfaces.d/ppp-example",
+    "/etc/ppp/peers/example",
+    "/etc/dnsmasq.d/lan.conf"
+  ],
+  "rewrite_files": {
+    "/etc/network/interfaces": "lo-only"
+  },
+  "nft_remove_tables": [
+    [
+      "inet",
+      "filter"
+    ],
+    [
+      "ip6",
+      "example_lan_ipv6"
+    ]
+  ],
+  "nft_remove_chains": [
+    [
+      "ip",
+      "nat",
+      "prerouting"
+    ],
+    [
+      "ip",
+      "nat",
+      "postrouting"
+    ]
+  ],
+  "wait_online_interfaces": [
+    "br-lan"
+  ],
+  "after_network_online": [
+    "example-resolver.service"
+  ],
+  "restart_after": [
+    "example-resolver.service"
+  ],
+  "modules": [
+    "wan",
+    "lan",
+    "firewall",
+    "ipv6"
+  ],
+  "ddns": true,
+  "checks": {
+    "ping": [
+      "1.1.1.1"
+    ],
+    "addrs": {
+      "br-lan": [
+        "{lan_cidr}"
+      ]
+    },
+    "listen": [
+      "{lan}:53"
+    ],
+    "active": [
+      "example-resolver.service"
+    ],
+    "links": [
+      "br-lan"
+    ],
+    "nft_keep": [
+      [
+        "ip",
+        "filter"
+      ],
+      [
+        "ip",
+        "nat"
+      ]
+    ]
+  }
+}

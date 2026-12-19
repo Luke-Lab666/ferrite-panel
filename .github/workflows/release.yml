@@ -1,0 +1,83 @@
+# 打安装包：打 v* 标签时自动编译 amd64（目标硬件）和 arm64（虚拟机测试用），准备 GitHub Release 草稿；
+# 也可以在 Actions 页面手动运行（只生成下载用的构件，不发布）。
+# 在 Debian 13 容器里编译，保证 glibc 和目标系统一致；通用目标，禁止 -march=native。
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    container: debian:trixie
+    steps:
+      - name: 系统工具
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git build-essential cmake pkg-config python3 openssl
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: 允许 git 读取仓库（容器里属主不同）
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Rust
+        run: |
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: 前端（rust-embed 编译时要用 web/dist）
+        run: cd web && npm ci --no-audit --no-fund && npm run build
+      - name: 测试
+        run: |
+          cargo test --workspace --locked -q
+          python3 -B scripts/test-installer.py
+          python3 -B scripts/test-update.py
+          FERRITE_TEST_TARGET=$(rustc -vV | sed -n 's/^host: //p') python3 -B scripts/test-third-party-notices.py
+      - name: 打包
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = tag ]; then export FERRITE_PKG_VERSION="${GITHUB_REF_NAME#v}"; fi
+          scripts/package.sh --skip-web
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ferrite-${{ matrix.arch }}
+          path: dist/*
+
+  draft:
+    if: github.ref_type == 'tag'
+    needs: package
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ferrite-*
+          path: dist
+          merge-multiple: true
+      - name: 核对两种架构的归档
+        run: |
+          cd dist
+          for arch in amd64 arm64; do
+            sha256sum --strict --check "ferrite-${GITHUB_REF_NAME#v}-$arch.tar.gz.sha256"
+          done
+      - name: 准备草稿，离线签名后再发布
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          files: dist/*

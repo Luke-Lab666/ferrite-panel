@@ -1,0 +1,15 @@
+[Unit]
+Description=Ferrite 签名自动更新
+After=network-online.target ferrite-recover.service
+ConditionPathExists=/etc/ferrite/update.json
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/ferrite-ctl update scheduled
+TimeoutStartSec=15min
+UMask=0077
+Nice=15
+IOSchedulingClass=idle
+PrivateTmp=yes
+ProtectHome=yes
+NoNewPrivileges=yes

@@ -1,0 +1,20 @@
+# Ferrite agent：root 运行，只监听 Unix socket，只接受白名单操作。由 ferrite-ctl 安装，请勿手工修改。
+[Unit]
+Description=Ferrite agent（root，白名单操作）
+Documentation=file:/opt/ferrite/current/docs/handbook.md
+After=local-fs.target
+# 停掉 agent 不影响已经生效的网络服务（ferrite-pppoe、ferrite-dnsmasq 等是各自独立的服务）
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/ferrite/agent.env
+ExecStart=/opt/ferrite/current/bin/ferrite-agent
+Restart=on-failure
+RestartSec=2
+# agent 要改 /etc 下的配置、执行 systemctl / nft，所以只做不影响这些操作的限制
+ProtectHome=yes
+PrivateTmp=yes
+UMask=0022
+
+[Install]
+WantedBy=multi-user.target

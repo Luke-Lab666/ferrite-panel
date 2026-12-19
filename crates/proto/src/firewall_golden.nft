@@ -1,0 +1,45 @@
+#!/usr/sbin/nft -f
+# 由 Ferrite 生成，请勿手工修改——手工修改会在下次应用时被覆盖
+# 只管理 inet ferrite 这一张表，不影响系统里的其他规则
+
+table inet ferrite
+delete table inet ferrite
+
+table inet ferrite {
+	set trusted_ifs {
+		type ifname
+		elements = { "lo", "br-lan", "enp0s1" }
+	}
+
+	chain input {
+		type filter hook input priority filter; policy drop;
+		ct state established,related accept
+		ct state invalid drop
+		iifname @trusted_ifs accept
+		icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept
+		udp sport 67 udp dport 68 accept
+		icmp type echo-request limit rate 10/second accept
+	}
+
+	chain forward {
+		type filter hook forward priority filter; policy drop;
+		tcp flags syn tcp option maxseg size set rt mtu
+		ct state established,related accept
+		ct state invalid drop
+		iifname "br-lan" oifname "br-lan" accept
+		iifname "br-lan" oifname != @trusted_ifs accept
+		ct status dnat meta nfproto ipv4 ip daddr 192.168.50.10 tcp dport 80 accept
+		ct status dnat meta nfproto ipv4 ip daddr 192.168.50.10 udp dport 5353 accept
+	}
+
+	chain prerouting {
+		type nat hook prerouting priority dstnat; policy accept;
+		iifname != @trusted_ifs meta nfproto ipv4 fib daddr type local tcp dport 8080 dnat ip to 192.168.50.10:80
+		iifname != @trusted_ifs meta nfproto ipv4 fib daddr type local udp dport 5353 dnat ip to 192.168.50.10:5353
+	}
+
+	chain postrouting {
+		type nat hook postrouting priority srcnat; policy accept;
+		iifname "br-lan" oifname != @trusted_ifs meta nfproto ipv4 masquerade
+	}
+}

@@ -1,0 +1,15 @@
+[Unit]
+Description=Ferrite 升级中断恢复
+After=local-fs.target
+Before=ferrite-agent.service ferrite-panel.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/python3 -I -B /opt/ferrite/recover.py recover-boot
+TimeoutStartSec=5min
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
+RequiredBy=ferrite-agent.service ferrite-panel.service

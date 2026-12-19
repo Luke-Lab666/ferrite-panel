@@ -1,0 +1,29 @@
+{
+  "name": "ferrite-web",
+  "private": true,
+  "license": "SEE LICENSE IN ../LICENSE",
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "check": "svelte-check --tsconfig ./tsconfig.json",
+    "test:ui": "node tests/responsive.mjs"
+  },
+  "devDependencies": {
+    "@sveltejs/vite-plugin-svelte": "^7.3.3",
+    "@tailwindcss/vite": "^4.3.5",
+    "@tsconfig/svelte": "^5.0.9",
+    "playwright": "1.58.2",
+    "svelte": "^5.61.1",
+    "svelte-check": "^4.8.0",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^6.0.3",
+    "vite": "^8.4.3"
+  },
+  "dependencies": {
+    "@lucide/svelte": "^1.92.0",
+    "echarts": "^6.1.0",
+    "yaml": "^2.9.1"
+  }
+}

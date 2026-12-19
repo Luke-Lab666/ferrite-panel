@@ -1,0 +1,557 @@
+#!/bin/bash
+# ferrite-ctl：Ferrite 的安装、升级、回滚、卸载和日常管理。
+#
+# 用法（都要 root）：
+#   ./install.sh                         在解压出来的安装包目录里首次安装（等于 ferrite-ctl install .）
+#   ferrite-ctl status                   查看版本、服务、端口、待确认变更
+#   ferrite-ctl upgrade <包.tar.gz>      升级（同目录要有 <包.tar.gz>.sha256）；失败自动回到旧版本
+#   ferrite-ctl doctor                   本机只读自检
+#   ferrite-ctl factory-reset            主机控制台确认后重置面板，保留网络和退回备份
+#   ferrite-ctl recover                  从中断的更新恢复，保留网络
+#   ferrite-ctl update status|check|apply|disable
+#   ferrite-ctl update enable <HTTPS目录> <公钥文件> [--auto]
+#   ferrite-ctl rollback [--yes]         回到上一个版本，数据恢复到升级前的备份
+#   ferrite-ctl uninstall [--yes] [--purge] [--remove-network]
+#                                        卸载。默认保留数据和网络配置（照常上网）；
+#                                        --purge 连面板数据、账号、用户一起删；
+#                                        --remove-network 另外列出 Ferrite 写的网络配置，确认后删除（重启后生效）
+#   ferrite-ctl reset-password           重置管理员密码（保留当前用户名）
+#   ferrite-ctl reset-tls                关闭 HTTPS（证书或域名出问题、打不开面板时用）
+#
+# 安全约定：安装、升级、回滚、卸载都不改网络（地址、路由、防火墙、DNS），
+# 安装前后会比对网络指纹，不一致就报错提醒。
+
+set -euo pipefail
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+umask 022
+
+# ───────────── 固定路径 ─────────────
+OPT=/opt/ferrite
+RELEASES=$OPT/releases
+CURRENT=$OPT/current
+STAGING=$OPT/.staging
+VAR=/var/lib/ferrite                 # agent 的状态文件也在这里（root 所有）
+DATA=$VAR/panel                      # 面板数据：数据库、配置、证书（ferrite 用户 0700）
+BACKUPS=$VAR/backups                 # 升级前的数据备份（root 0700）
+PREV_FILE=$VAR/install-previous      # 上一个版本号（回滚用）
+BACKUP_FILE=$VAR/install-backup      # 升级前那份备份的路径（回滚用）
+ETC=/etc/ferrite                     # 也放着 agent 写的网络配置，卸载时不整个删
+PANEL_ENV=$ETC/panel.env
+AGENT_ENV=$ETC/agent.env
+UNIT_DIR=/etc/systemd/system
+CTL_LINK=/usr/local/sbin/ferrite-ctl
+USER_NAME=ferrite
+LOCK=/run/ferrite-ctl.lock
+DEPS=(ppp dnsmasq-base nftables radvd iproute2)
+HEALTH_SECS=${FERRITE_CTL_HEALTH_SECS:-60}
+HELPER=/opt/ferrite/current/ferrite-update.py
+PYTHON=/usr/bin/python3
+SUPPORT=(ferrite-recover.service ferrite-update.service ferrite-update.timer)
+
+# Ferrite agent 写的网络配置（uninstall --remove-network 才会删）
+NET_UNITS=(ferrite-pppoe.service ferrite-dnsmasq.service ferrite-firewall.service ferrite-radvd.service)
+NET_FILES=(
+  /etc/systemd/system/ferrite-pppoe.service /etc/systemd/system/ferrite-pppoe.service.d
+  /etc/systemd/system/ferrite-dnsmasq.service /etc/systemd/system/ferrite-firewall.service
+  /etc/systemd/system/ferrite-radvd.service
+  /etc/systemd/network/05-ferrite-wan-ipv6.network
+  /etc/systemd/network/10-ferrite-wan.network /etc/systemd/network/10-ferrite-wan.network.d
+  /etc/systemd/network/20-ferrite-lan.netdev
+  /etc/systemd/network/21-ferrite-lan-bridge.network /etc/systemd/network/21-ferrite-lan-bridge.network.d
+  /etc/systemd/network/22-ferrite-lan-ports.network
+  /etc/ppp/peers/ferrite-wan
+  /etc/ferrite/firewall.nft /etc/ferrite/dnsmasq-lan.conf /etc/ferrite/dnsmasq-dns.conf
+  /etc/ferrite/dns-fallback.conf /etc/ferrite/radvd.conf
+  /etc/sysctl.d/90-ferrite-forward.conf
+  /var/lib/misc/ferrite-dnsmasq.leases
+)
+
+# ───────────── 输出 ─────────────
+say() { printf '%s\n' "$*"; }
+step() { printf '\n▶ %s\n' "$*"; }
+ok() { printf '  ✓ %s\n' "$*"; }
+warn() { printf '  ⚠ %s\n' "$*" >&2; }
+die() {
+  printf '\n✗ %s\n' "$*" >&2
+  exit 1
+}
+
+need_root() { [ "$(id -u)" -eq 0 ] || die "请用 root 运行（sudo）"; }
+
+take_lock() {
+  exec 9>"$LOCK"
+  flock -n 9 || die "另一个 ferrite-ctl 正在运行"
+}
+
+confirm() { # $1 提示；--yes 时跳过
+  [ "${YES:-0}" = 1 ] && return 0
+  local a
+  read -r -p "$1 [y/N] " a
+  [ "$a" = y ] || [ "$a" = Y ]
+}
+
+# ───────────── 安装包 ─────────────
+pkg_version() { cat "$1/VERSION"; }
+check_pkg_dir() {
+  [ -x "$PYTHON" ] || die "需要 Debian 13 的 python3 和 openssl，请先安装。"
+  "$PYTHON" -I -B "$1/ferrite-update.py" check-tree "$1" || die "安装包校验失败"
+}
+
+installed_version() {
+  if [ -L "$CURRENT" ] && [ -f "$CURRENT/VERSION" ]; then cat "$CURRENT/VERSION"; fi
+}
+
+# 原子地把 current 指向某个版本目录
+switch_current() {
+  ln -sfn "$RELEASES/$1" "$OPT/.current.new"
+  mv -T "$OPT/.current.new" "$CURRENT"
+}
+
+# 把当前版本里的服务文件装到 systemd
+install_units() {
+  install -m 0644 "$CURRENT/systemd/ferrite-agent.service" "$UNIT_DIR/ferrite-agent.service"
+  install -m 0644 "$CURRENT/systemd/ferrite-panel.service" "$UNIT_DIR/ferrite-panel.service"
+  for service in "${SUPPORT[@]}"; do
+    install -m 0644 "$CURRENT/systemd/$service" "$UNIT_DIR/$service"
+  done
+  install -m 0700 "$CURRENT/ferrite-update.py" "$OPT/recover.py"
+  systemctl daemon-reload
+  systemctl enable ferrite-recover.service
+}
+
+# ───────────── 网络指纹（安装、卸载前后比对） ─────────────
+net_fingerprint() {
+  {
+    ip -br addr 2>/dev/null | sort
+    ip -4 route 2>/dev/null | sort
+    ip -6 route 2>/dev/null | awk '!/^fe80/ && !/expires/' | sort
+    nft -s -t list ruleset 2>/dev/null # -s：不含计数器，规则在走流量时指纹也不变
+    if [ -f /etc/resolv.conf ]; then cat /etc/resolv.conf; fi
+  } | sha256sum | cut -c1-16
+}
+
+check_net_unchanged() { # $1 之前的指纹
+  local after
+  after=$(net_fingerprint)
+  if [ "$1" = "$after" ]; then
+    ok "网络状态没有变化（指纹 $after）"
+  else
+    warn "网络状态和开始前不一样（$1 → $after）。Ferrite 不应该改网络，请把这段输出发给开发者"
+  fi
+}
+
+# ───────────── 端口与健康检查 ─────────────
+panel_listen() { # panel.env 里的 FERRITE_LISTEN（没有就是默认值）
+  local l
+  l=$(sed -n 's/^FERRITE_LISTEN=//p' "$PANEL_ENV" 2>/dev/null | tail -1 || true)
+  printf '%s\n' "${l:-127.0.0.1:8080}"
+}
+
+panel_port() { local l; l=$(panel_listen); printf '%s\n' "${l##*:}"; }
+
+# 健康检查连哪个地址：监听所有地址时连本机回环，否则连监听的那个地址
+panel_host() {
+  local h
+  h=$(panel_listen)
+  h=${h%:*}
+  h=${h#[}
+  h=${h%]}
+  case "$h" in "::" | "0.0.0.0" | "") printf '127.0.0.1\n' ;; *) printf '%s\n' "$h" ;; esac
+}
+
+# 端口被别的程序占用（不是 ferrite-panel）就返回 0，并打印占用者
+port_taken() {
+  local p=$1 line
+  line=$(ss -Hltnp "sport = :$p" 2>/dev/null || true)
+  [ -n "$line" ] || return 1
+  printf '%s\n' "$line" | grep -q '"ferrite-panel"' && return 1
+  printf '%s\n' "$line"
+  return 0
+}
+
+# 面板 /api/health：返回 ok 且版本对得上（$1）
+panel_healthy() {
+  local port host body
+  port=$(panel_port)
+  host=$(panel_host)
+  body=$(timeout 5 bash -c 'exec 3<>"/dev/tcp/$1/$2" && printf "GET /api/health HTTP/1.0\r\nHost: localhost\r\n\r\n" >&3 && cat <&3' _ "$host" "$port" 2>/dev/null) || return 1
+  printf '%s' "$body" | grep -qF '"status":"ok"' || return 1
+  printf '%s' "$body" | grep -qF "\"version\":\"$1\""
+}
+
+agent_healthy() { "$CURRENT/bin/ferrite-agent" ping >/dev/null 2>&1; }
+
+# 等 agent 和面板都正常（最多 HEALTH_SECS 秒）
+wait_healthy() { # $1 期望的版本
+  local i
+  for ((i = 0; i < HEALTH_SECS; i++)); do
+    if agent_healthy && panel_healthy "$1"; then return 0; fi
+    sleep 1
+  done
+  return 1
+}
+
+restart_services() {
+  systemctl restart ferrite-agent.service
+  systemctl restart ferrite-panel.service
+}
+
+check_no_pending() {
+  [ ! -e "$VAR/update-pending.json" ] || die "请先运行 ferrite-ctl recover"
+  [ ! -e "$VAR/agent-pending.json" ] && [ ! -e "$DATA/config/tls.pending.json" ] || die "请先处理待确认变更"
+}
+
+# ───────────── 依赖 ─────────────
+install_deps() {
+  local missing=() p
+  for p in "${DEPS[@]}"; do
+    dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q 'install ok installed' || missing+=("$p")
+  done
+  if [ ${#missing[@]} -eq 0 ]; then
+    ok "依赖已齐全：${DEPS[*]}"
+    return
+  fi
+  [ "$INSTALL_DEPS" = 1 ] || die "缺少依赖：${missing[*]}。可先自行安装或使用 ./install.sh --install-deps"
+  say "  需要安装：${missing[*]}"
+  # 装包期间禁止任何服务自动启动（Debian 装完 radvd 等会尝试启动，等于改了网络）
+  # 不覆盖已有策略。在安装依赖时阻止软件包自行启动服务，离开子进程即清理。
+  [ ! -e /usr/sbin/policy-rc.d ] && [ ! -L /usr/sbin/policy-rc.d ] || die "系统已有服务安装策略，请先自行准备依赖"
+  (
+    umask 077
+    set -C
+    printf '#!/bin/sh\nexit 101\n' >/usr/sbin/policy-rc.d
+    trap 'rm -f /usr/sbin/policy-rc.d' EXIT
+    chmod 0755 /usr/sbin/policy-rc.d
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove --no-install-recommends "${missing[@]}"
+  )
+  # 系统自带的 radvd 服务不用（Ferrite 用自己的 ferrite-radvd），新装的就关掉开机自启
+  for p in "${missing[@]}"; do
+    [ "$p" = radvd ] && systemctl disable radvd.service >/dev/null 2>&1 || true
+  done
+  ok "依赖已安装：${missing[*]}（没有启动任何服务）"
+}
+
+# ───────────── 账号、目录、配置 ─────────────
+ensure_user() {
+  if ! id "$USER_NAME" >/dev/null 2>&1; then
+    useradd --system --user-group --home-dir "$DATA" --no-create-home --shell /usr/sbin/nologin "$USER_NAME"
+    ok "已创建系统用户 $USER_NAME（不能登录）"
+  fi
+}
+
+ensure_dirs() {
+  install -d -m 0755 -o root -g root "$OPT" "$RELEASES" "$VAR" "$ETC"
+  install -d -m 0700 -o root -g root "$BACKUPS"
+  install -d -m 0700 -o "$USER_NAME" -g "$USER_NAME" "$DATA"
+}
+
+write_env() {
+  [ -e "$PANEL_ENV" ] || install -m 0644 "$CURRENT/panel.env" "$PANEL_ENV"
+  local uid gid
+  uid=$(id -u "$USER_NAME")
+  gid=$(id -g "$USER_NAME")
+  cat >"$AGENT_ENV.tmp" <<EOF
+# 由 ferrite-ctl 生成，每次安装 / 升级都会重写
+FERRITE_AGENT_ALLOWED_UID=$uid
+FERRITE_AGENT_SOCKET_GID=$gid
+EOF
+  chmod 0644 "$AGENT_ENV.tmp"
+  mv "$AGENT_ENV.tmp" "$AGENT_ENV"
+}
+
+link_ctl() { ln -sfn "$CURRENT/ferrite-ctl" "$CTL_LINK"; }
+
+show_access() {
+  local listen
+  listen=$(panel_listen)
+  if grep -q '^FERRITE_PUBLIC_ORIGIN=' "$PANEL_ENV"; then
+    say "  继续使用原可信代理 HTTPS 管理入口。"
+  elif [[ $listen = 127.0.0.1:* ]]; then
+    say "  仅在回环监听。可从管理电脑连接：ssh -N -L 18080:$listen 用户@路由器地址"
+    say "  浏览器打开 http://127.0.0.1:18080/ ，首次改密后进入安装向导。"
+  else
+    say "  沿用已有监听 $listen，请核对防火墙及可信访问范围。"
+  fi
+}
+
+show_initial_password() {
+  local f=$DATA/initial-password
+  if [ -f "$f" ] && [ ! -L "$f" ]; then
+    say "  初始管理员账号：admin"
+    # 不把凭据输出到安装日志、管道或重定向的标准输出。
+    say "  请在可信本地终端查看 $f ，首次改密后自动清理。"
+  else
+    say "  已有管理员沿用原用户名和密码，忘记密码时可运行 ferrite-ctl reset-password。"
+  fi
+}
+
+# ───────────── install ─────────────
+cmd_install() {
+  local src
+  src=$(cd "${1:-.}" && pwd -P)
+  if [ $# -gt 0 ]; then shift; fi
+  INSTALL_DEPS=0
+  local dry=0 archive=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --check) dry=1 ;;
+      --install-deps) INSTALL_DEPS=1 ;;
+      --archive) [ $# -ge 2 ] || die "--archive 需要安装包路径"; archive=$2; shift ;;
+      *) die "用法：./install.sh [--check] [--install-deps] [--archive <安装包.tar.gz>]" ;;
+    esac
+    shift
+  done
+  need_root
+  if [ "$dry" = 0 ]; then take_lock; fi
+  check_no_pending
+
+  step "检查系统"
+  # shellcheck disable=SC1091
+  . /etc/os-release
+  [ "${ID:-}" = debian ] && [ "${VERSION_ID:-}" = 13 ] || die "只支持 Debian 13（这台是 ${PRETTY_NAME:-未知系统}）"
+  [ -d /run/systemd/system ] || die "需要 systemd"
+  ok "${PRETTY_NAME}，$(dpkg --print-architecture)"
+  check_pkg_dir "$src"
+  command -v openssl >/dev/null && [ -s /etc/ssl/certs/ca-certificates.crt ] || die "请先安装 openssl 与 ca-certificates"
+  "$PYTHON" -I -B -c 'import ssl,sqlite3,sys; sys.exit(not ssl.create_default_context().get_ca_certs())' ||
+    die "请核对 Python 标准库与本机 CA 信任库"
+  [ "$(df -B1 --output=avail /opt | tail -1)" -gt 268435456 ] || die "/opt 可用空间不足 256 MiB"
+  [ "$(df -B1 --output=avail /var/lib | tail -1)" -gt 134217728 ] || die "/var/lib 可用空间不足 128 MiB"
+  local ver
+  ver=$(pkg_version "$src")
+  local cur
+  cur=$(installed_version)
+  if [ -n "$cur" ] && [ "$cur" != "$ver" ]; then
+    die "已经装了 $cur。换版本请用：ferrite-ctl upgrade <安装包.tar.gz>"
+  fi
+  if [ -z "$cur" ] && [ -f "$ETC/update.json" ]; then
+    # 卸载时保留了发布者公钥：重装同样要过签名，防止换成未签名或旧版本的包
+    "$PYTHON" -I -B "$src/ferrite-update.py" pinned-install "$src" ${archive:+"$archive"} ||
+      die "未通过固定公钥核对，已停止安装"
+  fi
+  if [ -z "$cur" ]; then
+    local port
+    port=$(panel_port)
+    [[ $port =~ ^[1-9][0-9]{0,4}$ ]] && ((port <= 65535)) || die "请核对监听端口"
+    if port_taken "$port" >/dev/null; then
+      port_taken "$port" | sed 's/^/    /' >&2
+      die "端口 $port 已被别的程序占用。先停掉它，或者改 $PANEL_ENV 里的端口后再装"
+    fi
+    ok "端口 $port 空闲"
+    # 443 只是开 HTTPS 时的建议端口：被占（比如 nginx）不影响安装，开 HTTPS 时换个端口即可
+    if [ "$port" != 443 ] && port_taken 443 >/dev/null; then
+      warn "443 端口已被别的程序占用（$(port_taken 443 | awk '{print $NF}' | head -1)）。以后在「账户 → HTTPS」开 HTTPS 时请把端口改成 8443 之类的空闲端口"
+    fi
+  fi
+
+  if [ "$dry" = 1 ]; then
+    INSTALL_DEPS=0
+    install_deps
+    ok "预检通过，未写入系统或启动服务"
+    return
+  fi
+  if [ -n "$cur" ]; then
+    check_pkg_dir "$(readlink -f "$CURRENT")"
+    cmp -s "$src/SHA256SUMS" "$CURRENT/SHA256SUMS" || die "同一版本的归档内容不一致"
+    agent_healthy && panel_healthy "$ver" || die "相同版本已安装但服务异常，请执行 ferrite-ctl doctor"
+    ok "相同版本已安装，未重复启动服务"
+    return
+  fi
+  [ ! -e "$OPT" ] || [ -z "$(ls -A "$OPT")" ] || die "已有 Ferrite 安装目录，请先检查恢复状态"
+  local fp
+  fp=$(net_fingerprint)
+  step "安装依赖"
+  install_deps
+
+  step "安装 Ferrite $ver"
+  ensure_user
+  ensure_dirs
+  if [ ! -d "$RELEASES/$ver" ]; then
+    rm -rf "$STAGING"
+    mkdir -p "$STAGING"
+    cp -a "$src/." "$STAGING/"
+    chown -R root:root "$STAGING"
+    chmod 0755 "$STAGING"
+    check_pkg_dir "$STAGING"
+    mv "$STAGING" "$RELEASES/$ver"
+  fi
+  switch_current "$ver"
+  link_ctl
+  write_env
+  install_units
+  ok "程序：$RELEASES/$ver；数据：$DATA；设置：$PANEL_ENV"
+
+  step "启动服务"
+  systemctl enable ferrite-agent.service ferrite-panel.service >/dev/null 2>&1
+  restart_services
+  if wait_healthy "$ver"; then
+    ok "agent 和面板都已正常运行，开机会自动启动"
+  else
+    die "服务没有正常启动。可以运行 journalctl -u ferrite-panel -u ferrite-agent 查看原因"
+  fi
+  check_net_unchanged "$fp"
+  show_access
+  show_initial_password
+}
+
+# 仍由本机 root 控制，面板没有升级、写入发布公钥或重启这两个服务的接口。
+updater() {
+  need_root
+  [ -x "$PYTHON" ] && [ -f "$HELPER" ] || die "找不到更新工具，参阅离线救援手册"
+  exec "$PYTHON" -I -B "$HELPER" "$@"
+}
+
+cmd_rollback() {
+  need_root
+  [ -f "$PREV_FILE" ] || die "没有可退回的版本"
+  local prev
+  prev=$(cat "$PREV_FILE")
+  say "将回到 $prev 并恢复升级前的面板备份，停用自动更新。"
+  say "升级后改过的设置、登录会话、Passkey 和记录可能丢失，旧会话可能恢复。保留网络和应用卷。"
+  confirm "确定回滚？" || die "已取消"
+  updater rollback
+}
+
+# ───────────── uninstall ─────────────
+cmd_uninstall() {
+  local purge=0 rmnet=0 a
+  for a in "$@"; do
+    case "$a" in
+      --purge) purge=1 ;;
+      --remove-network) rmnet=1 ;;
+      --yes) YES=1 ;;
+      *) die "不认识的参数：$a" ;;
+    esac
+  done
+  need_root
+  take_lock
+  check_no_pending
+  say "将卸载 Ferrite 面板和 agent。"
+  if [ $purge = 1 ]; then
+    say "  --purge：同时删除面板数据（账号、Passkey、证书、日志）、$PANEL_ENV 和用户 $USER_NAME。"
+  else
+    say "  面板数据保留在 $VAR（重新安装后接着用）。"
+  fi
+  say "  Ferrite 写的网络配置保留，路由器照常上网。"
+  confirm "确定卸载？" || die "已取消"
+
+  local fp
+  fp=$(net_fingerprint)
+  step "停止并删除服务"
+  systemctl disable --now ferrite-update.timer ferrite-recover.service >/dev/null 2>&1 || true
+  for unit in "${SUPPORT[@]}"; do rm -f "$UNIT_DIR/$unit"; done
+  if [ "$purge" = 1 ]; then
+    rm -f "$ETC/update.json"
+  elif [ -f "$ETC/update.json" ]; then
+    warn "保留更新源与固定公钥，定时器已卸载。重装后请重新核对更新策略。"
+  fi
+  systemctl disable --now ferrite-panel.service ferrite-agent.service >/dev/null 2>&1 || true
+  rm -f "$UNIT_DIR/ferrite-panel.service" "$UNIT_DIR/ferrite-agent.service"
+  systemctl daemon-reload
+  systemctl reset-failed ferrite-panel.service ferrite-agent.service >/dev/null 2>&1 || true
+  rm -f "$CTL_LINK" "$AGENT_ENV"
+  # 本脚本就在 /opt/ferrite 里：bash 已经把它读进内存，删掉不影响继续执行
+  rm -rf "$OPT"
+  ok "服务、程序已删除"
+
+  if [ $purge = 1 ]; then
+    step "删除数据和用户"
+    rm -rf "$VAR" "$PANEL_ENV"
+    rmdir "$ETC" 2>/dev/null || true # 里面还有网络配置时保留
+    userdel "$USER_NAME" >/dev/null 2>&1 || true
+    getent group "$USER_NAME" >/dev/null && groupdel "$USER_NAME" >/dev/null 2>&1 || true
+    ok "数据、用户已删除"
+  fi
+  check_net_unchanged "$fp"
+  say "  提示：IPv6 前缀变化后不会再自动更新局域网的 IPv6（那是 agent 做的）。"
+
+  [ $rmnet = 1 ] && remove_network
+  return 0
+}
+
+remove_network() {
+  step "Ferrite 写的网络配置"
+  local present=() f
+  for f in "${NET_FILES[@]}"; do [ -e "$f" ] && present+=("$f"); done
+  if [ ${#present[@]} -eq 0 ]; then
+    ok "没有找到 Ferrite 写的网络配置"
+    return
+  fi
+  printf '    %s\n' "${present[@]}"
+  say "  删除后，下次重启时 WAN 拨号、局域网 DHCP / DNS、防火墙、IPv6 都不会再由 Ferrite 配置，"
+  say "  路由器可能无法上网，需要你自己重新配置网络。现在正在运行的网络不会马上断。"
+  local a
+  read -r -p "  确定删除就输入 REMOVE-NETWORK：" a
+  [ "$a" = REMOVE-NETWORK ] || {
+    say "  已取消，网络配置保留"
+    return
+  }
+  systemctl disable "${NET_UNITS[@]}" >/dev/null 2>&1 || true
+  rm -rf "${present[@]}"
+  systemctl daemon-reload
+  rmdir "$ETC" 2>/dev/null || true
+  ok "已删除（重启后生效）"
+}
+
+# ───────────── 日常 ─────────────
+cmd_status() {
+  local cur
+  cur=$(installed_version)
+  [ -n "$cur" ] || die "还没有安装 Ferrite"
+  say "版本：$cur"
+  [ -f "$PREV_FILE" ] && say "可回滚到：$(cat "$PREV_FILE")"
+  say "agent：$(systemctl is-active ferrite-agent.service 2>/dev/null || true)$(agent_healthy && echo '，响应正常')"
+  say "面板：$(systemctl is-active ferrite-panel.service 2>/dev/null || true)$(panel_healthy "$cur" && echo '，响应正常')"
+  say "监听：$(ss -Hltnp 2>/dev/null | awk '/"ferrite-panel"/ {print $4}' | tr '\n' ' ')"
+  [ -e "$VAR/agent-pending.json" ] && say "有网络变更正在等确认"
+  [ -e "$DATA/config/tls.pending.json" ] && say "HTTPS 设置正在等确认"
+  return 0
+}
+
+panel_cli() { # 用面板用户执行面板的子命令
+  runuser -u "$USER_NAME" -- env FERRITE_DATA_DIR="$DATA" "$CURRENT/bin/ferrite-panel" "$@"
+}
+
+cmd_reset_password() {
+  need_root
+  take_lock
+  check_no_pending
+  if [ -t 1 ]; then
+    panel_cli reset-admin-password
+  else
+    runuser -u "$USER_NAME" -- env FERRITE_DATA_DIR="$DATA" FERRITE_RESET_PASSWORD_FILE="$DATA/reset-password" "$CURRENT/bin/ferrite-panel" reset-admin-password
+    say "请在本机查看并删除 $DATA/reset-password"
+  fi
+}
+
+cmd_reset_tls() {
+  need_root
+  take_lock
+  [ ! -e "$VAR/update-pending.json" ] || die "请先运行 ferrite-ctl recover"
+  panel_cli reset-tls >/dev/null
+  systemctl restart ferrite-panel.service
+  ok "HTTPS 已关闭，面板已重启"
+  show_access
+}
+
+main() {
+  local cmd=${1:-}
+  [ $# -gt 0 ] && shift
+  case "$cmd" in
+    install) cmd_install "$@" ;;
+    upgrade|update|doctor|recover|factory-reset) updater "$cmd" "$@" ;;
+    verify) exec "$PYTHON" -I -B "$(dirname "$(readlink -f "$0")")/ferrite-update.py" verify "$@" ;;
+    rollback)
+      [ "${1:-}" = --yes ] && YES=1
+      cmd_rollback
+      ;;
+    uninstall) cmd_uninstall "$@" ;;
+    status) cmd_status ;;
+    reset-password) cmd_reset_password ;;
+    reset-tls) cmd_reset_tls ;;
+    version) installed_version ;;
+    *) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; [ -z "$cmd" ] || return 2 ;;
+  esac
+}
+
+main "$@"
