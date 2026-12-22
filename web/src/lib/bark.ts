@@ -11,7 +11,7 @@ export const events = {
   agent: 'Agent 离线与恢复',
   quota: '设备流量达到配额',
   resources: 'CPU、内存、温度、磁盘空间告警与恢复',
-  tailscale: 'Tailscale 服务异常、登录失效与恢复',
+  tailscale: 'Tailscale 服务、授权、离线、状态读取异常与恢复',
   docker: 'Docker 服务及受管容器异常与恢复',
   certificate: '站点证书到期、校验异常与恢复（仅可信代理模式）',
 }

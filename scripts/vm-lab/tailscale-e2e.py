@@ -209,7 +209,7 @@ def scenarios():
                   events=["tailscale"], show_addresses=False)
     check(p.save("bark", {"enabled": True, "devices": [device]})[0] == 200, "T8 临时 Bark 订阅")
     for i, (running, backend, title) in enumerate([
-        (True, "NeedsLogin", "Tailscale 需要授权"), (False, "Unavailable", "Tailscale 服务异常"),
+        (True, "NeedsLogin", "Tailscale 需要授权"), (False, "Unavailable", "Tailscale 服务未运行"),
         (True, "Running", "Tailscale 已恢复")
     ], 1):
         simulate_connection(running, backend)
